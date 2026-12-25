@@ -1,4 +1,3 @@
-
 name: Dump Stick War IL2CPP
 
 on:
@@ -10,7 +9,7 @@ permissions:
 jobs:
   dump:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
 
     steps:
       - name: Checkout workspace
@@ -28,22 +27,70 @@ jobs:
         with:
           dotnet-version: 8.0.x
 
-      - name: Validate files
+      - name: Validate and extract input
+        shell: bash
         run: |
-          test -f input/libil2cpp.so
-          test -f input/global-metadata.dat
+          set -euo pipefail
 
-      - name: Build
+          test -s input/libil2cpp.zip
+          test -s input/global-metadata.dat
+
+          python3 - <<'PY'
+          import zipfile
+          import shutil
+          from pathlib import Path, PurePosixPath
+
+          archive = Path("input/libil2cpp.zip")
+          destination = Path("input/libil2cpp.so")
+
+          with zipfile.ZipFile(archive, "r") as z:
+              bad_file = z.testzip()
+              if bad_file is not None:
+                  raise SystemExit(f"Corrupt ZIP member: {bad_file}")
+
+              matches = [
+                  item for item in z.infolist()
+                  if not item.is_dir()
+                  and PurePosixPath(item.filename).name == "libil2cpp.so"
+              ]
+
+              if len(matches) != 1:
+                  raise SystemExit(
+                      f"Expected exactly one libil2cpp.so, found {len(matches)}"
+                  )
+
+              with z.open(matches[0]) as source:
+                  with destination.open("wb") as target:
+                      shutil.copyfileobj(source, target)
+
+          if not destination.is_file() or destination.stat().st_size == 0:
+              raise SystemExit("Extraction failed: libil2cpp.so is empty")
+
+          print(f"Extracted successfully: {destination.stat().st_size} bytes")
+          PY
+
+          sha256sum input/libil2cpp.so input/global-metadata.dat
+
+      - name: Build Dumper
+        shell: bash
         run: |
-          dotnet build tool/Il2CppDumper/Il2CppDumper.csproj -c Release -f net8.0
+          set -euo pipefail
+          dotnet build tool/Il2CppDumper/Il2CppDumper.csproj \
+            -c Release \
+            -f net8.0
 
       - name: Run Dumper
+        shell: bash
         run: |
+          set -euo pipefail
+
           mkdir -p output
+
           dotnet tool/Il2CppDumper/bin/Release/net8.0/Il2CppDumper.dll \
             "$GITHUB_WORKSPACE/input/libil2cpp.so" \
             "$GITHUB_WORKSPACE/input/global-metadata.dat" \
-            "$GITHUB_WORKSPACE/output" 2>&1 | tee output/dumper.log
+            "$GITHUB_WORKSPACE/output" \
+            2>&1 | tee output/dumper.log
 
       - name: Upload results
         if: always()
