@@ -1,4 +1,4 @@
-name: Dump Stick War IL2CPP
+name: Inspect Stick War Gem Logic
 
 on:
   workflow_dispatch:
@@ -7,96 +7,104 @@ permissions:
   contents: read
 
 jobs:
-  dump:
+  inspect:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
 
     steps:
       - name: Checkout workspace
         uses: actions/checkout@v4
 
-      - name: Checkout compatible dumper
-        uses: actions/checkout@v4
-        with:
-          repository: c01ns/Il2CppDumper
-          ref: master
-          path: tool
-
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: 8.0.x
-
-      - name: Validate and extract input
+      - name: Extract original libil2cpp.so
         shell: bash
         run: |
           set -euo pipefail
-
           test -s input/libil2cpp.zip
-          test -s input/global-metadata.dat
-
           python3 - <<'PY'
-          import zipfile
-          import shutil
+          import zipfile, shutil
           from pathlib import Path, PurePosixPath
 
-          archive = Path("input/libil2cpp.zip")
-          destination = Path("input/libil2cpp.so")
-
-          with zipfile.ZipFile(archive, "r") as z:
-              bad_file = z.testzip()
-              if bad_file is not None:
-                  raise SystemExit(f"Corrupt ZIP member: {bad_file}")
-
+          src = Path("input/libil2cpp.zip")
+          dst = Path("input/libil2cpp.so")
+          with zipfile.ZipFile(src) as z:
               matches = [
-                  item for item in z.infolist()
-                  if not item.is_dir()
-                  and PurePosixPath(item.filename).name == "libil2cpp.so"
+                  x for x in z.infolist()
+                  if not x.is_dir()
+                  and PurePosixPath(x.filename).name == "libil2cpp.so"
               ]
-
               if len(matches) != 1:
-                  raise SystemExit(
-                      f"Expected exactly one libil2cpp.so, found {len(matches)}"
-                  )
-
-              with z.open(matches[0]) as source:
-                  with destination.open("wb") as target:
-                      shutil.copyfileobj(source, target)
-
-          if not destination.is_file() or destination.stat().st_size == 0:
-              raise SystemExit("Extraction failed: libil2cpp.so is empty")
-
-          print(f"Extracted successfully: {destination.stat().st_size} bytes")
+                  raise SystemExit(f"Expected one libil2cpp.so, found {len(matches)}")
+              with z.open(matches[0]) as r, dst.open("wb") as w:
+                  shutil.copyfileobj(r, w)
+          if dst.stat().st_size < 1024:
+              raise SystemExit("Extracted ELF is unexpectedly small")
           PY
+          sudo apt-get update
+          sudo apt-get install -y llvm binutils
+          file input/libil2cpp.so | tee output-file.txt
+          sha256sum input/libil2cpp.so | tee sha256.txt
+          readelf -hW input/libil2cpp.so > elf-header.txt
+          readelf -lW input/libil2cpp.so > elf-program-headers.txt
 
-          sha256sum input/libil2cpp.so input/global-metadata.dat
-
-      - name: Build Dumper
+      - name: Disassemble gem and save methods
         shell: bash
         run: |
           set -euo pipefail
-          dotnet build tool/Il2CppDumper/Il2CppDumper.csproj \
-            -c Release \
-            -f net8.0
-
-      - name: Run Dumper
-        shell: bash
-        run: |
-          set -euo pipefail
-
           mkdir -p output
+          cp output-file.txt sha256.txt elf-header.txt elf-program-headers.txt output/
 
-          dotnet tool/Il2CppDumper/bin/Release/net8.0/Il2CppDumper.dll \
-            "$GITHUB_WORKSPACE/input/libil2cpp.so" \
-            "$GITHUB_WORKSPACE/input/global-metadata.dat" \
-            "$GITHUB_WORKSPACE/output" \
-            2>&1 | tee output/dumper.log
+          cat > output/targets.txt <<'EOF'
+          # RVA      Method
+          0xD63074   GemController.get_Gems
+          0xD561E0   GemController.GiveGems
+          0xD63194   GemController.SpendGems
+          0xD66B9C   GemController.MergeInDistributedGems
+          0xD66EBC   GemController.BuildGemsFromDistributedLedger
+          0xD67014   GemController.BuildGemsFromLegacyGemStore
+          0xD67270   GemController.WriteGemsToJson
+          0xD6730C   GemController.SaveLegacyGemsEntry
+          0xD6738C   GemController.SaveDistributedGemsEntry
+          0xD67564   GemController.LoadGemsFromJson
+          0xD677D4   GemController.InitDistributedGemsOnFirstLoad
+          0x91E81C   DistributedByDeviceIdCounter.Count
+          0x91E6A8   DistributedByDeviceIdCounter.Add
+          0x91EB58   DistributedByDeviceIdCounter.Subtract
+          0x91ECC4   DistributedByDeviceIdCounter.MergeIn
+          0x91FE08   ObfuscatedCounter.Count
+          0x91FE6C   ObfuscatedCounter.Add
+          0x91FF20   ObfuscatedCounter.Subtract
+          0xD26E40   CloudSyncData.MergeInCloudSave
+          0xD2A0E8   CloudSyncManager.MergeInCloudSaveAndThenWriteCurrentStateToCloud
+          EOF
 
-      - name: Upload results
+          LLVM_OBJDUMP="$(command -v llvm-objdump || find /usr/bin -name 'llvm-objdump-*' | sort -V | tail -n1)"
+          test -n "$LLVM_OBJDUMP"
+
+          {
+            echo "=== ELF header ==="
+            cat output/elf-header.txt
+            echo
+            echo "=== Program headers / load segments ==="
+            cat output/elf-program-headers.txt
+            echo
+            echo "=== Disassembly windows (RVA starts; 0x100 bytes each) ==="
+            while read -r address method; do
+              case "${address:-}" in ""|\#*) continue ;; esac
+              start=$((address))
+              stop=$((start + 0x100))
+              printf '\n\n===== %s @ %s =====\n' "$method" "$address"
+              "$LLVM_OBJDUMP" -d --start-address="$start" --stop-address="$stop" input/libil2cpp.so 2>&1 || true
+            done < output/targets.txt
+          } > output/gem-disassembly.txt
+
+          echo "Disassembly generated."
+          test -s output/gem-disassembly.txt
+
+      - name: Upload analysis
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: stickwar-il2cpp-dump
+          name: stickwar-gem-native-analysis
           path: output/
           if-no-files-found: warn
           retention-days: 3
