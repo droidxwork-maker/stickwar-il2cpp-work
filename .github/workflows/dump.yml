@@ -1,0 +1,55 @@
+
+name: Dump Stick War IL2CPP
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dump:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout workspace
+        uses: actions/checkout@v4
+
+      - name: Checkout compatible dumper
+        uses: actions/checkout@v4
+        with:
+          repository: c01ns/Il2CppDumper
+          ref: master
+          path: tool
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Validate files
+        run: |
+          test -f input/libil2cpp.so
+          test -f input/global-metadata.dat
+
+      - name: Build
+        run: |
+          dotnet build tool/Il2CppDumper/Il2CppDumper.csproj -c Release -f net8.0
+
+      - name: Run Dumper
+        run: |
+          mkdir -p output
+          dotnet tool/Il2CppDumper/bin/Release/net8.0/Il2CppDumper.dll \
+            "$GITHUB_WORKSPACE/input/libil2cpp.so" \
+            "$GITHUB_WORKSPACE/input/global-metadata.dat" \
+            "$GITHUB_WORKSPACE/output" 2>&1 | tee output/dumper.log
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stickwar-il2cpp-dump
+          path: output/
+          if-no-files-found: warn
+          retention-days: 3
